@@ -8,6 +8,7 @@ using CUE4Parse.UE4.Assets.Exports.Texture;
 using CUE4Parse.UE4.IO.Objects;
 using CUE4Parse.UE4.Objects.UObject;
 using CUE4Parse.UE4.VirtualFileSystem;
+using CUE4Parse_Conversion.Options;
 using CUE4Parse_Conversion.Textures;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -48,9 +49,46 @@ public sealed partial class FModelService
         var f = File(s, path);
         string? sha = null;
         if (hash) { CheckSize(f); sha = Convert.ToHexStringLower(SHA256.HashData(f.Read())); }
-        return new { asset = Info(f), sha256 = sha, payloads = s.Files.Where(p => p.IsUePackagePayload &&
-            p.PathWithoutExtension.Equals(f.PathWithoutExtension, StringComparison.OrdinalIgnoreCase)).Select(Info).ToArray() };
+        return new { asset = Info(f), sha256 = sha, payloads = ResolvePayloads(s, f).Select(Info).ToArray() };
     }, ct);
+
+    internal static GameFile[] ResolveRawExportFiles(GameSession s, GameFile f)
+    {
+        var files = new List<GameFile> { f };
+        if (!f.IsUePackage || s.Provider.Versions.Game < CUE4Parse.UE4.Versions.EGame.GAME_UE4_0)
+            return files.ToArray();
+
+        var seen = new HashSet<GameFile>(ReferenceEqualityComparer.Instance) { f };
+        void AddUnique(GameFile? candidate)
+        {
+            if (candidate is not null && seen.Add(candidate))
+                files.Add(candidate);
+        }
+
+        s.Provider.Files.FindPayloads(f, out var uexp, out var ubulks, out var uptnls, cookedIndexLookup: true);
+        AddUnique(uexp);
+        foreach (var ubulk in ubulks) AddUnique(ubulk);
+        foreach (var uptnl in uptnls) AddUnique(uptnl);
+
+        if (f is FIoStoreEntry { IsOptionalSegmentPackage: false } ioEntry &&
+            s.Provider.Files.TryGetOptionalSegmentPackage(ioEntry.ChunkId.AsPackageId(), out var optFile) &&
+            optFile is FIoStoreEntry optEntry)
+        {
+            AddUnique(optEntry);
+            s.Provider.Files.FindPayloads(optEntry, out var optUexp, out var optUbulks, out var optUptnls, cookedIndexLookup: true);
+            AddUnique(optUexp);
+            foreach (var ubulk in optUbulks) AddUnique(ubulk);
+            foreach (var uptnl in optUptnls) AddUnique(uptnl);
+        }
+
+        return files.ToArray();
+    }
+
+    internal static GameFile[] ResolvePayloads(GameSession s, GameFile f)
+    {
+        var all = ResolveRawExportFiles(s, f);
+        return all.Length <= 1 ? [] : all[1..];
+    }
 
     public Task<object> ReadFile(string id, string path, string encoding, int offset, int count, CancellationToken ct) => InSession(id, s =>
     {
@@ -164,7 +202,7 @@ public sealed partial class FModelService
         if (maxSize is < 32 or > 2048) throw new ArgumentException("maxSize must be 32..2048.");
         var texture = ExportObject(s, path, objectName, exportIndex) as UTexture ?? throw new NotSupportedException("Selected export is not a texture. List the package exports and choose a texture.");
         ct.ThrowIfCancellationRequested();
-        var decoded = texture.Decode(maxSize, s.Provider.Versions.Platform) ?? throw new NotSupportedException("No decodable texture mip found.");
+        var decoded = texture.Decode(maxSize, new ExportOptions(texturePlatform: s.Provider.Versions.Platform), ct) ?? throw new NotSupportedException("No decodable texture mip found.");
         using var bitmap = decoded.ToSkBitmap();
         var scale = Math.Min(1.0, (double)maxSize / Math.Max(bitmap.Width, bitmap.Height));
         using var resized = scale < 1 ? bitmap.Resize(new SKImageInfo(Math.Max(1, (int)(bitmap.Width * scale)), Math.Max(1, (int)(bitmap.Height * scale))), SKFilterQuality.Medium) : null;
