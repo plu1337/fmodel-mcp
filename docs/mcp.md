@@ -30,6 +30,8 @@ Copy `examples/fmodel-mcp.config.json` to `fmodel-mcp.local.json` and edit the a
   "outputRoot": "./Exports/Mcp",
   "oodleLibrary": null,
   "fmodelSettingsPath": null,
+  "additionalFModelSettingsPaths": [],
+  "trustSavedGameRoots": false,
   "maxSessions": 4,
   "maxJobs": 32,
   "maxBatchAssets": 500,
@@ -125,7 +127,7 @@ Additional saved-profile commands:
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `fmodel_list_saved_games` | Optional `selector` (name or directory), `offset`/`limit` (game pagination), `candidateOffset`/`candidateLimit` (mapping candidate pagination). Returns saved names, directories, selected profile, access status, resolved/fallback engine profiles, local mapping candidates (`mappingCandidateCount`, `mappingOverflow`, `mappingCandidatesOmitted`, `nextCandidateOffset`, `candidateBudgetExceeded`), saved key counts and `savedKeysValid`, plus top-level `totalGames`, `nextOffset`, and `responseTruncated`. Requires `fmodelSettingsPath` configured by the installer or user. |
+| `fmodel_list_saved_games` | Optional `selector` (name or directory), `offset`/`limit` (game pagination), `candidateOffset`/`candidateLimit` (mapping candidate pagination). Returns saved names, directories, selected profile, access status (`allowed`, `directoryAllowed`, `mappingAllowed`, and `trustSavedGameRoots` across primary and `additionalFModelSettingsPaths`), configured `settingsPaths`, `settingsWarnings`, resolved/fallback engine profiles, local mapping candidates (`mappingCandidateCount`, `mappingOverflow`, `mappingCandidatesOmitted`, `nextCandidateOffset`, `candidateBudgetExceeded`), saved key counts and `savedKeysValid`, plus top-level `totalGames`, `nextOffset`, and `responseTruncated`. Requires `fmodelSettingsPath` or `additionalFModelSettingsPaths`. |
 | `fmodel_open_saved_game` | Optional `selector` (name or directory; empty = last saved selection), `mappingsPath`, `readScriptData` (default true). Returns an ordinary session handle for all asset tools. |
 
 All tool names start with `fmodel_`. Read/list operations expose `readOnlyHint`; state-changing calls
@@ -133,7 +135,7 @@ are marked nondestructive. Tools do not send messages or make network requests.
 
 | Command | Purpose and key arguments |
 | --- | --- |
-| `capabilities` | Server purpose, access roots, limits, codec availability, limitations. |
+| `capabilities` | Server purpose, access roots (`inputRoots`, and `effectiveInputRoots` which matches static `inputRoots` unless `trustSavedGameRoots=true`), `configuredSettingsCount`, limits, codec availability, limitations. |
 | `list_options` | Enumerated `category`, substring `filter`, `offset`, `limit`. |
 | `open_game` | `options`: required `directory`, `game`; optional mappings, keys, platform, version overrides, parser flags. |
 | `list_sessions` | IDs and directories of open sessions. |

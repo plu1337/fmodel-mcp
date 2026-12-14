@@ -1,12 +1,12 @@
 namespace FModel.Mcp;
 
-public sealed class PathPolicy(ServerOptions options)
+public sealed partial class PathPolicy(ServerOptions options)
 {
     public string Input(string path, bool directory = false)
     {
         if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Input paths must be absolute.");
-        var full = Path.GetFullPath(path);
-        if (!options.InputRoots.Any(root => IsWithin(root, full)))
+        var full = directory ? NormalizeDirectoryPath(path) : Path.GetFullPath(path);
+        if (!IsAllowed(full, directory))
             throw new ArgumentException("Path is outside configured inputRoots. Update the server configuration to allow it.");
         RejectLinks(full);
         if (directory ? !Directory.Exists(full) : !File.Exists(full))

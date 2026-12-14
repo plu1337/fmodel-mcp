@@ -74,12 +74,21 @@ partial reference graphs with their evidence limits.
 
 ## Dependency integration
 
-Saved-profile integration reads only the explicitly configured `fmodelSettingsPath`. A fresh installer
-can select that file from FModel's standard local settings location and import the selected game's
-access roots and cached Oodle path. The server re-reads saved profiles on demand; it never changes
-FModel's settings, grants roots from settings at runtime, or downloads keys/mappings. Saved key values
-stay out of model-facing responses. Cache mapping selection is automatic only for one matching file;
-ambiguous builds require an explicit choice. Unsaved UI selections are outside this integration.
+Saved-profile integration reads only the explicitly configured `fmodelSettingsPath` and optional
+`additionalFModelSettingsPaths` (up to 16 files, stream-bounded to 16 MiB per file and 64 MiB cumulative).
+A fresh installer can select FModel's standard local settings file and import the selected game's access
+roots and cached Oodle path while keeping `trustSavedGameRoots=false` by default, so changing saved games
+never expands static `inputRoots` (drive and UNC share roots are rejected across static and dynamic roots).
+When a user explicitly opts into `trustSavedGameRoots=true`, `PathPolicy` dynamically authorizes valid
+saved `PerDirectory` directories, `<OutputDirectory>/.data/mappings`, and single-file explicit
+`.usmap`/`.jmap`/`.jmap.gz` overrides (rejecting relative paths and reparse points, and respecting
+per-directory case sensitivity on Windows) and re-checks authorization at session and export checkpoints
+so removed profiles are revoked unless the path is still covered by another active authorization rule
+(such as static `inputRoots`, a remaining parent or mappings cache directory in the same settings file, or
+another configured settings file).
+The server never modifies FModel's settings or downloads keys/mappings. Saved key values stay out of
+model-facing responses. Cache mapping selection is automatic only for one matching file; ambiguous builds
+require an explicit choice. Unsaved UI selections are outside this integration.
 
 The parser is bootstrapped into the ignored `CUE4Parse/` directory. Bootstrap uses upstream revision
 `90b49aa7e6e350efc5cc031fff69d8d06fbf9592` with ZIP SHA-256

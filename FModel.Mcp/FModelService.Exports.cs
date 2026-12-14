@@ -90,16 +90,25 @@ public sealed partial class FModelService
         var finalState = "failed";
         try
         {
-            await session.Gate.WaitAsync(ct); locked = true;
+            BeforeExportGateHook?.Invoke(job.Id);
+            var gateWaitTask = session.Gate.WaitAsync(ct);
+            OnExportGateWaitTaskCreated?.Invoke(job.Id, gateWaitTask);
+            await gateWaitTask; locked = true;
             if (session.Closed) throw new InvalidOperationException("Session is closed.");
+            EnsureSessionAuthorized(session);
             lock (job.Sync) { ct.ThrowIfCancellationRequested(); job.State = "running"; }
             foreach (var path in request.Paths)
             {
                 ct.ThrowIfCancellationRequested();
-                lock (job.Sync) job.CurrentPath = path;
+                BeforeExportItemHook?.Invoke(path);
                 ExportItem result;
-                try { result = await ExportOne(session, request, path, job.OutputDirectory, ct); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { result = new(path, false, [], ErrorMessage(ex)); }
+                using (_paths.BeginAuthorizationScope())
+                {
+                    EnsureSessionAuthorized(session, reuseCurrentScope: true);
+                    lock (job.Sync) job.CurrentPath = path;
+                    try { result = await ExportOne(session, request, path, job.OutputDirectory, ct); }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { result = new(path, false, [], ErrorMessage(ex)); }
+                }
                 lock (job.Sync) job.Results.Add(result);
             }
             lock (job.Sync)

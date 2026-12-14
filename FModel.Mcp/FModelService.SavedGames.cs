@@ -19,13 +19,14 @@ public sealed partial class FModelService
     private sealed record SavedGame(string Name, bool Selected, OpenGameOptions Options, string[] MappingCandidates,
         bool ExplicitMapping, bool Allowed, bool Supported = true, bool ProfileFallback = false,
         bool MappingOverflow = false, int MappingCandidateCount = 0, string? Warning = null, string? Error = null,
-        bool SavedKeysValid = true)
+        bool SavedKeysValid = true, bool DirectoryAllowed = false, bool MappingAllowed = true)
     {
         public object Summary(string[]? inlineCandidates = null, bool candidatesOmitted = false, int? nextCandidateOffset = null, bool candidateBudgetExceeded = false) => new
         {
             name = Name, selected = Selected, directory = Options.Directory, game = Options.Game,
-            texturePlatform = Options.TexturePlatform, allowed = Allowed,
-            directoryExists = Allowed && IsValidAbsolutePath(Options.Directory) && !PathPolicy.HasReparsePoint(Options.Directory) && Directory.Exists(Options.Directory),
+            texturePlatform = Options.TexturePlatform,
+            allowed = Allowed, directoryAllowed = DirectoryAllowed, mappingAllowed = MappingAllowed,
+            directoryExists = DirectoryAllowed && IsValidAbsolutePath(Options.Directory) && !PathPolicy.HasReparsePoint(Options.Directory) && Directory.Exists(Options.Directory),
             mappingsPath = Options.MappingsPath,
             mappingCandidates = inlineCandidates ?? MappingCandidates,
             mappingCandidatesOmitted = candidatesOmitted,
@@ -54,7 +55,9 @@ public sealed partial class FModelService
     {
         ValidatePage(candidateOffset, candidateLimit);
         ValidatePage(offset, limit);
-        var allGames = ReadSavedGames();
+        using var authScope = _paths.BeginAuthorizationScope();
+        var allGames = ReadAllSavedGames(out var settingsWarnings);
+        var effectiveSettingsPaths = _options.EffectiveSettingsPaths();
         var filtered = string.IsNullOrWhiteSpace(selector)
             ? allGames
             : allGames.Where(g =>
@@ -116,6 +119,8 @@ public sealed partial class FModelService
                     name = shortName,
                     selected = g.Selected,
                     allowed = g.Allowed,
+                    directoryAllowed = g.DirectoryAllowed,
+                    mappingAllowed = g.MappingAllowed,
                     supported = g.Supported,
                     savedKeysValid = g.SavedKeysValid,
                     mappingCandidateCount = g.MappingCandidateCount,
@@ -133,8 +138,11 @@ public sealed partial class FModelService
 
             return new
             {
-                configured = _options.FModelSettingsPath is not null,
+                configured = effectiveSettingsPaths.Length > 0,
                 settingsPath = compactMetadata ? null : _options.FModelSettingsPath,
+                settingsPaths = compactMetadata ? Array.Empty<string>() : effectiveSettingsPaths,
+                trustSavedGameRoots = _options.TrustSavedGameRoots,
+                settingsWarnings = compactMetadata ? Array.Empty<string>() : settingsWarnings,
                 metadataOmitted = compactMetadata,
                 totalGames = filtered.Length,
                 offset,
@@ -206,7 +214,8 @@ public sealed partial class FModelService
 
     public async Task<object> OpenSavedGame(string selector, string? mappingsPath, bool readScriptData, CancellationToken ct)
     {
-        var games = ReadSavedGames();
+        using var authScope = _paths.BeginAuthorizationScope();
+        var games = ReadAllSavedGames(out _);
         var matches = games.Where(g => string.IsNullOrWhiteSpace(selector) ? g.Selected :
             string.Equals(g.Name, selector, StringComparison.OrdinalIgnoreCase) ||
             SameDirectoryPath(g.Options.Directory, selector)).ToArray();
@@ -218,7 +227,7 @@ public sealed partial class FModelService
         if (!saved.SavedKeysValid)
             throw new ArgumentException("Saved AES keys for this game contain an invalid GUID or 64-hex-digit key format. Update the keys in FModel or use fmodel_open_game with explicit keys.");
         var request = saved.Options;
-        // A settings file cannot grant filesystem access. The installer/user must configure roots separately.
+        // Access requires either static inputRoots or explicit opt-in trustSavedGameRoots, and is re-checked at session and export checkpoints.
         _paths.Input(request.Directory, true);
         if (mappingsPath is not null) request.MappingsPath = mappingsPath;
         else if (!saved.ExplicitMapping && saved.MappingOverflow)
@@ -229,26 +238,8 @@ public sealed partial class FModelService
         return await OpenGameInternal(request, saved.ProfileFallback, saved.Warning, ct);
     }
 
-    private SavedGame[] ReadSavedGames()
+    private SavedGame[] ParseSavedGamesFromJObject(JObject settings, bool allowSelected = true)
     {
-        if (_options.FModelSettingsPath is null) return [];
-        var settingsPath = _options.FModelSettingsPath;
-        PathPolicy.RejectLinks(settingsPath);
-        if (!System.IO.File.Exists(settingsPath)) throw new FileNotFoundException("Configured FModel settings file was not found.");
-        const int maxSettingsBytes = 16 * 1024 * 1024;
-        JObject settings;
-        try
-        {
-            if (new FileInfo(settingsPath).Length > maxSettingsBytes) throw new ArgumentException("FModel settings exceed the 16 MiB limit.");
-            var json = System.IO.File.ReadAllText(settingsPath);
-            if (json.Length > maxSettingsBytes) throw new ArgumentException("FModel settings exceed the size limit.");
-            settings = JObject.Parse(json);
-        }
-        catch (JsonException) { throw new ArgumentException("FModel settings contain invalid JSON. Save the settings in FModel and retry."); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            throw new IOException("Unable to read the configured FModel settings file.");
-        }
         var current = settings["GameDirectory"]?.Type == JTokenType.String ? (string?)settings["GameDirectory"] : null;
         var output = settings["OutputDirectory"]?.Type == JTokenType.String ? (string?)settings["OutputDirectory"] : null;
         var cache = IsValidAbsolutePath(output) ? Path.Combine(output!, ".data", "mappings") : null;
@@ -260,7 +251,7 @@ public sealed partial class FModelService
         string[] GetCachedMappingFiles()
         {
             if (cacheLoaded) return cachedMappingFiles ?? [];
-            if (cache is not null && _options.InputRoots.Any(root => PathPolicy.IsWithin(root, cache)))
+            if (cache is not null && _paths.IsLexicallyAuthorized(cache, true))
             {
                 PathPolicy.RejectLinks(cache);
                 if (Directory.Exists(cache))
@@ -282,7 +273,7 @@ public sealed partial class FModelService
             cacheLoaded = true;
             return cachedMappingFiles ?? [];
         }
-        return directories.Properties().Select(entry => ParseSavedDirectoryEntry(entry, current, GetCachedMappingFiles)).ToArray();
+        return directories.Properties().Select(entry => ParseSavedDirectoryEntry(entry, allowSelected ? current : null, GetCachedMappingFiles)).ToArray();
     }
 
     private SavedGame ParseSavedDirectoryEntry(JProperty entry, string? current, Func<string[]> getCachedMappingFiles)
@@ -294,7 +285,7 @@ public sealed partial class FModelService
             var fallbackSelected = SameDirectoryPath(current, fallbackDir);
             return new SavedGame(fallbackName, fallbackSelected, new() { Directory = fallbackDir, Game = string.Empty, TexturePlatform = string.Empty },
                 [], false, false, Supported: false, Error: "A saved game entry in FModel settings is malformed. Re-save the directory profile in FModel.",
-                SavedKeysValid: false);
+                SavedKeysValid: false, DirectoryAllowed: false, MappingAllowed: false);
         }
 
         var directory = (value["GameDirectory"]?.Type == JTokenType.String ? (string?)value["GameDirectory"] : null) ?? entry.Name;
@@ -306,10 +297,10 @@ public sealed partial class FModelService
         {
             return new SavedGame(name, selected, new() { Directory = directory, Game = string.Empty, TexturePlatform = string.Empty },
                 [], false, false, Supported: false, Error: "A saved game directory is not absolute. Update it in FModel.",
-                SavedKeysValid: false);
+                SavedKeysValid: false, DirectoryAllowed: false, MappingAllowed: false);
         }
 
-        var allowed = _options.InputRoots.Any(root => PathPolicy.IsWithin(root, directory)) && !PathPolicy.HasReparsePoint(directory);
+        var directoryAllowed = _paths.IsAllowed(directory, true);
         var engineResolved = TryResolveSavedEngineProfile(value["UeVersion"], out var game, out var profileFallback, out var engineWarning, out var engineError);
         var platformResolved = TryResolveSavedTexturePlatform(value["TexturePlatform"], out var platform, out var platformError);
 
@@ -333,11 +324,11 @@ public sealed partial class FModelService
         catch (Exception ex) when (ex is JsonException or FormatException or InvalidCastException or OverflowException or ArgumentException)
         {
             var effectiveKeysValid = keysParsed && savedKeysValid;
-            var effectiveAllowed = allowed && endpointsParsed &&
-                (mappingPath is null || (_options.InputRoots.Any(root => PathPolicy.IsWithin(root, mappingPath)) && !PathPolicy.HasReparsePoint(mappingPath)));
+            var effectiveMappingAllowed = endpointsParsed && (mappingPath is null || _paths.IsAllowed(mappingPath, false));
+            var effectiveAllowed = directoryAllowed && effectiveMappingAllowed;
             return new SavedGame(name, selected, new() { Directory = directory, Game = game, TexturePlatform = platform },
                 [], false, effectiveAllowed, Supported: false, ProfileFallback: profileFallback, Warning: engineWarning, Error: MalformedSavedEntryError,
-                SavedKeysValid: effectiveKeysValid);
+                SavedKeysValid: effectiveKeysValid, DirectoryAllowed: directoryAllowed, MappingAllowed: effectiveMappingAllowed);
         }
 
         string[] candidates = [];
@@ -363,6 +354,8 @@ public sealed partial class FModelService
             }
         }
 
+        var mappingAllowed = mappingPath is null || _paths.IsAllowed(mappingPath, false);
+        var allowed = directoryAllowed && mappingAllowed;
         var supported = engineResolved && platformResolved;
         var keyFormatWarning = savedKeysValid ? null : "One or more saved AES keys have an invalid GUID or 64-hex-digit key format.";
         var warningParts = new[] { engineWarning, overflowWarning, keyFormatWarning }.Where(w => !string.IsNullOrWhiteSpace(w)).ToArray();
@@ -373,7 +366,8 @@ public sealed partial class FModelService
             Directory = directory, Game = game, TexturePlatform = platform, MappingsPath = mappingPath,
             AesKeys = keys, CustomVersions = customVersions,
             VersionOptions = versionOptions, MapStructTypes = mapStructTypes
-        }, candidates, explicitMapping, allowed, supported, profileFallback, mappingOverflow, mappingCandidateCount, warning, error, savedKeysValid);
+        }, candidates, explicitMapping, allowed, supported, profileFallback, mappingOverflow, mappingCandidateCount, warning, error,
+            savedKeysValid, directoryAllowed, mappingAllowed);
     }
 
     private static void ParseSavedEndpoints(JToken? endpointsToken, out bool explicitMapping, out string? mappingPath)
@@ -652,17 +646,10 @@ public sealed partial class FModelService
     internal static bool SameDirectoryPath(string? a, string? b)
     {
         if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (IsValidAbsolutePath(a) && IsValidAbsolutePath(b))
-            return string.Equals(NormalizeDirectoryForCompare(a!), NormalizeDirectoryForCompare(b!), comparison);
+            return PathPolicy.MatchesAuthorizedDirectory(a!, b!);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         return string.Equals(a.TrimEnd('/', '\\'), b.TrimEnd('/', '\\'), comparison);
-    }
-
-    private static string NormalizeDirectoryForCompare(string path)
-    {
-        var full = Path.GetFullPath(path);
-        var trimmed = Path.TrimEndingDirectorySeparator(full);
-        return trimmed.Length > 0 ? trimmed : full;
     }
 
     private static bool TryParseExactEnumName<T>(string? text, out T value) where T : struct, Enum
