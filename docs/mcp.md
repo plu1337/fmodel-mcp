@@ -125,7 +125,7 @@ Additional saved-profile commands:
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `fmodel_list_saved_games` | No arguments. Returns saved names, directories, selected profile, access status, local mapping candidates and key counts. Requires `fmodelSettingsPath` configured by the installer or user. |
+| `fmodel_list_saved_games` | Optional `selector` (name or directory), `offset`/`limit` (game pagination), `candidateOffset`/`candidateLimit` (mapping candidate pagination). Returns saved names, directories, selected profile, access status, resolved/fallback engine profiles, local mapping candidates (`mappingCandidateCount`, `mappingOverflow`, `mappingCandidatesOmitted`, `nextCandidateOffset`, `candidateBudgetExceeded`), saved key counts and `savedKeysValid`, plus top-level `totalGames`, `nextOffset`, and `responseTruncated`. Requires `fmodelSettingsPath` configured by the installer or user. |
 | `fmodel_open_saved_game` | Optional `selector` (name or directory; empty = last saved selection), `mappingsPath`, `readScriptData` (default true). Returns an ordinary session handle for all asset tools. |
 
 All tool names start with `fmodel_`. Read/list operations expose `readOnlyHint`; state-changing calls

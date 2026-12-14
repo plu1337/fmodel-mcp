@@ -57,6 +57,8 @@ internal sealed class GameSession(string id, string directory, AbstractVfsFilePr
     public SemaphoreSlim Gate { get; } = new(1, 1);
     public volatile bool Closed;
     public string? MappingsPath { get; set; }
+    public bool ProfileFallback { get; init; }
+    public string? ProfileWarning { get; init; }
     public GameFile[] Files { get; set; } = [];
     public FAssetRegistryState? Registry { get; set; }
     public void RefreshFiles() => Files = Provider.Files.Values.OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToArray();

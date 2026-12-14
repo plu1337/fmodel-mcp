@@ -65,6 +65,23 @@ public sealed class PathPolicy(ServerOptions options)
         }
     }
 
+    public static bool HasReparsePoint(string path)
+    {
+        try
+        {
+            for (var item = new FileInfo(Path.GetFullPath(path)); item is not null; item = item.Directory is { } parent ? new FileInfo(parent.FullName) : null)
+            {
+                if ((File.Exists(item.FullName) || Directory.Exists(item.FullName)) && (File.GetAttributes(item.FullName) & FileAttributes.ReparsePoint) != 0)
+                    return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     public static void CheckInputTree(string root, CancellationToken ct)
     {
         var pending = new Stack<string>();

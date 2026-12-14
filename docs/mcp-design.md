@@ -82,17 +82,28 @@ stay out of model-facing responses. Cache mapping selection is automatic only fo
 ambiguous builds require an explicit choice. Unsaved UI selections are outside this integration.
 
 The parser is bootstrapped into the ignored `CUE4Parse/` directory. Bootstrap uses upstream revision
-`2bcceaf7bf129e4a52bc36d0a174dd3efb5fbfe0` with ZIP SHA-256
-`B93A68CE9E88027DD5C2E9DDF72C9A56112B4E92DF56885DC7C9570CC2A1FA0F`.
-It preserves existing source and fails if the expected integration points are absent.
+`90b49aa7e6e350efc5cc031fff69d8d06fbf9592` with ZIP SHA-256
+`6E7C70D6E6A608F4954D58169FC2211788D7D6770DC950C41AC004E609A33625` and records an explicit integration
+profile stamp (`90b49aa7e6e350efc5cc031fff69d8d06fbf9592:upstream`) so branch integrations stay isolated.
+It verifies every anchor in memory before writing and fails if expected integration points are absent or
+unexpected non-upstream modifications are present.
 
-Two integration changes are deliberately small and reproduced by `scripts/Initialize-Mcp.ps1`:
+Small, auditable integrations are applied by `scripts/Initialize-Mcp.ps1`:
 
 1. `ExportSession.OutputPathValidator`: an optional callback applied before directory creation to every
    conversion output, including automatically queued dependencies. FModel's desktop behavior is unchanged
    when the callback is absent. The MCP server checks path containment, invalid/device names and links.
-2. Direct `Microsoft.Bcl.Memory` 10.0.10 dependency: replaces the vulnerable transitive 9.0.0 version
-   discovered during restore. See the [.NET advisory](https://github.com/advisories/GHSA-73j8-2gch-69rq).
+2. Offline, read-only and input-confined parser guards: disables `RocketLeagueAes` remote HTTP key lookup,
+   keeps `HoKWDefaultFileProvider` / `HoKdbContainerStream` / `HoKdbFileReader` / `CoAPakFileReader` index
+   generation strictly in memory with zero parent-directory writes, confines `AEDefaultFileProvider`
+   `Store`/`repo6` reads to `_workingDirectory`, and disables `ProSpiEncryption` parent executable scanning
+   and native DLL extraction.
+3. Encrypted container lifecycle guards: defers encrypted `global.utoc` `IoGlobalData` initialization until
+   matching keys are submitted, tracks and binds keys for plaintext-index / encrypted-content PAKs, and
+   rebuilds `Files` when `PostMount()` unmounts archives.
+4. `Microsoft.Bcl.Memory` 11.0.0: natively referenced by the pinned CUE4Parse revision (`CUE4Parse.csproj`
+   and `Directory.Packages.props`, replacing the vulnerable transitive 9.0.0 version from
+   [GHSA-73j8-2gch-69rq](https://github.com/advisories/GHSA-73j8-2gch-69rq)) and asserted during bootstrap.
 
 MCP uses the official [C# SDK](https://github.com/modelcontextprotocol/csharp-sdk) NuGet package 2.2.0 and
 its [stdio hosting pattern](https://github.com/modelcontextprotocol/csharp-sdk/blob/main/docs/concepts/getting-started.md).
