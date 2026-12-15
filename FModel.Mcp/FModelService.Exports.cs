@@ -1,4 +1,5 @@
 using System.Text;
+using CUE4Parse.FileProvider.Objects;
 using CUE4Parse.UE4.Assets.Exports.Material;
 using CUE4Parse.UE4.Assets.Exports.Animation;
 using CUE4Parse_Conversion;
@@ -18,7 +19,12 @@ public sealed partial class FModelService
         var session = Session(sessionId);
         await InSession(sessionId, s =>
         {
-            foreach (var path in request.Paths) { var f = File(s, path); CheckSize(f); PathPolicy.ValidateRelative(f.Path); }
+            foreach (var path in request.Paths)
+            {
+                var f = File(s, path);
+                if (request.Mode == "raw") ValidateRawExportFileSet(s, f);
+                else { CheckSize(f); PathPolicy.ValidateRelative(f.Path); }
+            }
             return true;
         }, ct);
         lock (_jobsSync)
@@ -84,16 +90,25 @@ public sealed partial class FModelService
         var finalState = "failed";
         try
         {
-            await session.Gate.WaitAsync(ct); locked = true;
+            BeforeExportGateHook?.Invoke(job.Id);
+            var gateWaitTask = session.Gate.WaitAsync(ct);
+            OnExportGateWaitTaskCreated?.Invoke(job.Id, gateWaitTask);
+            await gateWaitTask; locked = true;
             if (session.Closed) throw new InvalidOperationException("Session is closed.");
+            EnsureSessionAuthorized(session);
             lock (job.Sync) { ct.ThrowIfCancellationRequested(); job.State = "running"; }
             foreach (var path in request.Paths)
             {
                 ct.ThrowIfCancellationRequested();
-                lock (job.Sync) job.CurrentPath = path;
+                BeforeExportItemHook?.Invoke(path);
                 ExportItem result;
-                try { result = await ExportOne(session, request, path, job.OutputDirectory, ct); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { result = new(path, false, [], ErrorMessage(ex)); }
+                using (_paths.BeginAuthorizationScope())
+                {
+                    EnsureSessionAuthorized(session, reuseCurrentScope: true);
+                    lock (job.Sync) job.CurrentPath = path;
+                    try { result = await ExportOne(session, request, path, job.OutputDirectory, ct); }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { result = new(path, false, [], ErrorMessage(ex)); }
+                }
                 lock (job.Sync) job.Results.Add(result);
             }
             lock (job.Sync)
@@ -131,12 +146,14 @@ public sealed partial class FModelService
         PathPolicy.ValidateRelative(file.Path);
         if (request.Mode == "raw")
         {
-            foreach (var payload in session.Files.Where(f => f.IsUePackagePayload && f.PathWithoutExtension == file.PathWithoutExtension)) CheckSize(payload);
+            ValidateRawExportFileSet(session, file);
             var data = file.IsUePackage ? session.Provider.SavePackage(file) : new Dictionary<string, byte[]> { [file.Path] = file.Read() };
             var written = new List<string>();
             foreach (var (name, bytes) in data)
             {
                 ct.ThrowIfCancellationRequested();
+                if (bytes.LongLength > _options.MaxReadBytes)
+                    throw new InvalidOperationException("Asset exceeds maxReadBytes. Increase the server limit for this asset.");
                 var output = PathPolicy.OutputFile(root, "raw/" + name);
                 await System.IO.File.WriteAllBytesAsync(output, bytes, ct); written.Add(output);
             }
@@ -195,6 +212,17 @@ public sealed partial class FModelService
         var outputs = result.SelectMany(r => r.DiskFilePaths ?? []).ToArray();
         return new(path, result.Count > 0 && errors.Count == 0, outputs,
             errors.Count > 0 ? string.Join("; ", errors) : skipped.Count > 0 ? "Skipped unsupported export types: " + string.Join(", ", skipped) : null);
+    }
+
+    private void ValidateRawExportFileSet(GameSession session, GameFile file)
+    {
+        foreach (var item in ResolveRawExportFiles(session, file))
+        {
+            if (item is CUE4Parse.FileProvider.Objects.OsGameFile loose)
+                _paths.Input(loose.ActualFile.FullName);
+            CheckSize(item);
+            PathPolicy.ValidateRelative(item.Path);
+        }
     }
 
     internal static string ValidateConversionOutput(string root, string candidate)

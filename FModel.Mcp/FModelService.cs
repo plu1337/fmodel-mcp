@@ -7,6 +7,7 @@ using CUE4Parse.FileProvider.Vfs;
 using CUE4Parse.GameTypes.AshEchoes.FileProvider;
 using CUE4Parse.GameTypes.HonorOfKings.FileProvider;
 using CUE4Parse.GameTypes.LordOfMysteries.FileProvider;
+using CUE4Parse.GameTypes.MarchOfGiants.FileProvider;
 using CUE4Parse.GameTypes.Theia.FileProvider;
 using CUE4Parse.MappingsProvider;
 using CUE4Parse.MappingsProvider.Jmap;
@@ -18,7 +19,6 @@ using CUE4Parse.UE4.Objects.Core.Serialization;
 using CUE4Parse.UE4.Versions;
 using CUE4Parse.UE4.VirtualFileSystem;
 using CUE4Parse_Conversion.Options;
-using CUE4Parse_Conversion.Textures;
 using CUE4Parse_Conversion.Writers.UEFormat.Enums;
 
 namespace FModel.Mcp;
@@ -31,12 +31,18 @@ public sealed partial class FModelService : IAsyncDisposable
     private readonly ConcurrentDictionary<string, ExportJob> _jobs = new();
     private readonly SemaphoreSlim _sessionCreation = new(1, 1);
     private readonly object _jobsSync = new();
+    internal Action? AfterSessionCreationLockHook { get; set; }
+    internal Action? BeforeSessionPublishHook { get; set; }
+    internal Action<string>? BeforeExportGateHook { get; set; }
+    internal Action<string, Task>? OnExportGateWaitTaskCreated { get; set; }
+    internal Action<string>? BeforeExportItemHook { get; set; }
+    internal SemaphoreSlim? GetSessionGateForTest(string id) =>
+        _sessions.TryGetValue(id, out var s) && !s.Closed ? s.Gate : null;
 
     public FModelService(ServerOptions options, PathPolicy paths)
     {
         _options = options;
         _paths = paths;
-        TextureDecoder.UseAssetRipperTextureDecoder = true;
         PropertyUtil.SearchPropertyInTemplate = true;
         if (options.OodleLibrary is not null)
         {
@@ -46,21 +52,59 @@ public sealed partial class FModelService : IAsyncDisposable
         }
     }
 
-    public object Capabilities() => new
+    public object Capabilities()
     {
-        name = "FModel MCP", version = "1.1.1", parser = typeof(DefaultFileProvider).Assembly.GetName().Version?.ToString(),
-        transport = "stdio", operatingSystem = Environment.OSVersion.ToString(),
-        inputRoots = _options.InputRoots, outputRoot = _options.OutputRoot,
-        limits = new { _options.MaxSessions, _options.MaxJobs, _options.MaxBatchAssets, _options.MaxReadBytes, _options.MaxResponseChars, maxPageSize = 200 },
-        oodleLoaded = OodleHelper.Instance is not null,
-        savedGamesConfigured = _options.FModelSettingsPath is not null,
-        workflows = new[] { "local PAK/IoStore/loose files", "AES and USMAP/JMAP", "browse/search", "package exports/properties/imports/names",
-            "IoStore referencers", "asset registry", "localization", "text/binary reads", "texture preview", "raw/JSON/texture/audio/mesh/animation/material/world export", "batch jobs", "session comparison" },
-        limitations = new[] { "No control of the desktop FModel UI or 3D viewport", "No Fortnite/Valorant live streaming, remote key lookup or downloads",
-            "No repacking or editing game archives", "Cooked assets do not recover original source code",
-            "Support depends on the selected CUE4Parse game profile, mappings, keys and installed native codecs",
-            "IoStore referencers use container import metadata; they are not a complete soft-reference graph" }
-    };
+        using var authScope = _paths.BeginAuthorizationScope();
+        var version = "1.1.1";
+        var parser = typeof(DefaultFileProvider).Assembly.GetName().Version?.ToString();
+        var effectiveInputRoots = _options.TrustSavedGameRoots ? _paths.EffectiveInputRoots() : _options.InputRoots;
+        var configuredSettingsCount = _options.EffectiveSettingsPaths().Length;
+        var limits = new { _options.MaxSessions, _options.MaxJobs, _options.MaxBatchAssets, _options.MaxReadBytes, _options.MaxResponseChars, maxPageSize = 200 };
+        var oodleLoaded = OodleHelper.Instance is not null;
+        var savedGamesConfigured = configuredSettingsCount > 0;
+
+        object full = new
+        {
+            name = "FModel MCP", version, parser,
+            transport = "stdio", operatingSystem = Environment.OSVersion.ToString(),
+            inputRoots = _options.InputRoots, effectiveInputRoots,
+            trustSavedGameRoots = _options.TrustSavedGameRoots, outputRoot = _options.OutputRoot,
+            limits, oodleLoaded, savedGamesConfigured, configuredSettingsCount,
+            workflows = new[] { "local PAK/IoStore/loose files", "AES and USMAP/JMAP", "browse/search", "package exports/properties/imports/names",
+                "IoStore referencers", "asset registry", "localization", "text/binary reads", "texture preview", "raw/JSON/texture/audio/mesh/animation/material/world export", "batch jobs", "session comparison" },
+            limitations = new[] { "No control of the desktop FModel UI or 3D viewport", "No Fortnite/Valorant live streaming, remote key lookup or downloads",
+                "No repacking or editing game archives", "Cooked assets do not recover original source code",
+                "Support depends on the selected CUE4Parse game profile, mappings, keys and installed native codecs",
+                "IoStore referencers use container import metadata; they are not a complete soft-reference graph" }
+        };
+        if (ProtocolJson.Serialize(full).Length <= _options.MaxResponseChars)
+            return full;
+
+        object compact = new
+        {
+            name = "FModel MCP", version, parser,
+            transport = "stdio", operatingSystem = Environment.OSVersion.ToString(),
+            inputRoots = _options.InputRoots, effectiveInputRoots,
+            trustSavedGameRoots = _options.TrustSavedGameRoots, outputRoot = _options.OutputRoot,
+            limits, oodleLoaded, savedGamesConfigured, configuredSettingsCount,
+            detailsOmittedForBudget = true
+        };
+        if (ProtocolJson.Serialize(compact).Length <= _options.MaxResponseChars)
+            return compact;
+
+        return new
+        {
+            name = "FModel MCP", version, parser,
+            transport = "stdio",
+            inputRootCount = _options.InputRoots.Length,
+            effectiveInputRootCount = effectiveInputRoots.Length,
+            trustSavedGameRoots = _options.TrustSavedGameRoots,
+            outputRootConfigured = !string.IsNullOrWhiteSpace(_options.OutputRoot),
+            limits, oodleLoaded, savedGamesConfigured, configuredSettingsCount,
+            detailsOmittedForBudget = true,
+            pathsOmittedForBudget = true
+        };
+    }
 
     public object EnumValues(string category, string filter, int offset, int limit)
     {
@@ -76,19 +120,31 @@ public sealed partial class FModelService : IAsyncDisposable
         return Paginate(values.Where(x => Contains(x, filter)).ToArray(), offset, limit);
     }
 
-    public async Task<object> OpenGame(OpenGameOptions request, CancellationToken ct)
+    public Task<object> OpenGame(OpenGameOptions request, CancellationToken ct) =>
+        OpenGameInternal(request, profileFallback: false, profileWarning: null, ct);
+
+    private async Task<object> OpenGameInternal(OpenGameOptions request, bool profileFallback, string? profileWarning, CancellationToken ct)
     {
+        using var initialAuthScope = _paths.BeginAuthorizationScope(reuseExisting: true);
         var directory = _paths.Input(request.Directory, true);
         var game = ParseEnum<EGame>(request.Game);
         var platform = ParseEnum<ETexturePlatform>(request.TexturePlatform);
-        var mappings = request.MappingsPath is null ? null : LoadMappings(request.MappingsPath);
+        if (game == EGame.GAME_AshEchoes && IsAshEchoesPaksSubdirectory(directory))
+            throw new ArgumentException("Ash Echoes requires opening the game root directory containing both Content/Paks and Store, not the Content/Paks subdirectory alone.");
+        var normalizedMappingsPath = request.MappingsPath is null ? null : _paths.Input(request.MappingsPath);
+        var mappings = normalizedMappingsPath is null ? null : LoadMappings(normalizedMappingsPath);
         var keys = ParseKeys(request.AesKeys ?? []);
         var versions = new VersionContainer(game, platform, customVersions: new FCustomVersionContainer(request.CustomVersions?.Select(v =>
             new FCustomVersion(ParseGuid(v.Key), v.Value))), optionOverrides: request.VersionOptions, mapStructTypesOverrides: request.MapStructTypes);
+        initialAuthScope.Dispose();
+
         await _sessionCreation.WaitAsync(ct);
         try
         {
             if (_sessions.Count >= _options.MaxSessions) throw new InvalidOperationException("Session limit reached. Close a session first.");
+            AfterSessionCreationLockHook?.Invoke();
+            // Re-verify authorization after acquiring the creation lock in case saved settings or links changed while queued.
+            VerifyPathsStillAuthorized(directory, normalizedMappingsPath);
             return await Task.Run<object>(() =>
             {
                 PathPolicy.CheckInputTree(directory, ct);
@@ -98,6 +154,7 @@ public sealed partial class FModelService : IAsyncDisposable
                     EGame.GAME_AshEchoes => new AEDefaultFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
                     EGame.GAME_HonorofKingsWorld => new HoKWDefaultFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
                     EGame.GAME_LordOfMysteries => new LoMDefaultFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
+                    EGame.GAME_MarchofGiants => new MogFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
                     EGame.GAME_ArcRaiders or EGame.GAME_Highguard or EGame.GAME_MARVELTokonFightingSouls => new TheiaFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
                     _ => new DefaultFileProvider(directory, SearchOption.AllDirectories, versions, comparer)
                 };
@@ -112,10 +169,21 @@ public sealed partial class FModelService : IAsyncDisposable
                     if (keys.Count > 0) provider.SubmitKeys(keys);
                     provider.PostMount();
                     ct.ThrowIfCancellationRequested();
-                    var session = new GameSession(Guid.NewGuid().ToString("N"), directory, provider) { MappingsPath = request.MappingsPath };
+                    var session = new GameSession(Guid.NewGuid().ToString("N"), directory, provider)
+                    {
+                        MappingsPath = normalizedMappingsPath,
+                        ProfileFallback = profileFallback,
+                        ProfileWarning = profileWarning
+                    };
                     session.RefreshFiles();
+                    BeforeSessionPublishHook?.Invoke();
+                    // Re-verify authorization and response budget right before publishing so revoked or unreturnable sessions never leak.
+                    VerifyPathsStillAuthorized(directory, normalizedMappingsPath);
+                    var info = BuildSessionInfoResponse(session);
+                    if (ProtocolJson.Serialize(info).Length > _options.MaxResponseChars)
+                        throw new InvalidOperationException("Session metadata exceeds maxResponseChars. Increase maxResponseChars.");
                     _sessions[session.Id] = session;
-                    return SessionInfo(session);
+                    return info;
                 }
                 catch { provider.Dispose(); throw; }
             }, ct);
@@ -123,13 +191,45 @@ public sealed partial class FModelService : IAsyncDisposable
         finally { _sessionCreation.Release(); }
     }
 
-    public object ListSessions() => new { sessions = _sessions.Values.Select(s => new { sessionId = s.Id, directory = s.Directory }).ToArray() };
-    public Task<object> GetSession(string id, CancellationToken ct) => InSession(id, s => SessionInfo(s), ct);
+    private static bool IsAshEchoesPaksSubdirectory(string directory)
+    {
+        var normalized = directory.Replace('\\', '/').TrimEnd('/');
+        return normalized.EndsWith("/Content/Paks", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public object ListSessions()
+    {
+        using (_paths.BeginAuthorizationScope())
+        {
+            var visible = new List<object>();
+            foreach (var s in _sessions.Values)
+            {
+                if (s.Closed) continue;
+                if (!IsSessionCurrentlyAuthorizedInCurrentScope(s))
+                {
+                    if (s.Gate.Wait(0))
+                    {
+                        try
+                        {
+                            if (!s.Closed && !IsSessionCurrentlyAuthorizedInCurrentScope(s))
+                                RevokeSessionLocked(s);
+                        }
+                        finally { s.Gate.Release(); }
+                    }
+                    continue;
+                }
+                visible.Add(new { sessionId = s.Id, directory = s.Directory });
+            }
+            return new { sessions = visible.ToArray() };
+        }
+    }
+    public Task<object> GetSession(string id, CancellationToken ct) => InSession(id, s => BuildSessionInfoResponse(s), ct);
 
     private static object SessionInfo(GameSession s) => new
     {
-        sessionId = s.Id, directory = s.Directory, projectName = s.Provider.ProjectName, game = s.Provider.Versions.Game.ToString(),
+        sessionId = s.Id, directory = s.Directory, projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
         texturePlatform = s.Provider.Versions.Platform.ToString(), providerType = s.Provider.GetType().Name,
+        profileFallback = s.ProfileFallback, warning = s.ProfileWarning,
         fileCount = s.Files.Length, mountedArchives = s.Provider.MountedVfs.Count, unloadedArchives = s.Provider.UnloadedVfs.Count,
         requiredKeyGuids = s.Provider.RequiredKeys.Select(k => k.ToString()).ToArray(), suppliedKeyCount = s.Provider.Keys.Count,
         mappingsPath = s.MappingsPath, hasMappings = s.Provider.MappingsContainer is not null,
@@ -137,15 +237,51 @@ public sealed partial class FModelService : IAsyncDisposable
         hasIoStoreGlobalData = s.Provider.GlobalData is not null
     };
 
+    private object BuildSessionInfoResponse(GameSession s)
+    {
+        var full = SessionInfo(s);
+        if (ProtocolJson.Serialize(full).Length <= _options.MaxResponseChars)
+            return full;
+
+        var requiredKeyCount = s.Provider.RequiredKeys.Count;
+        object compact = new
+        {
+            sessionId = s.Id, directory = s.Directory, projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
+            texturePlatform = s.Provider.Versions.Platform.ToString(), providerType = s.Provider.GetType().Name,
+            profileFallback = s.ProfileFallback, warning = s.ProfileWarning,
+            fileCount = s.Files.Length, mountedArchives = s.Provider.MountedVfs.Count, unloadedArchives = s.Provider.UnloadedVfs.Count,
+            requiredKeyCount, requiredKeyGuidsOmittedForBudget = requiredKeyCount > 0, suppliedKeyCount = s.Provider.Keys.Count,
+            mappingsPath = s.MappingsPath, hasMappings = s.Provider.MappingsContainer is not null,
+            culture = s.Provider.Internationalization.Culture, registryLoaded = s.Registry is not null,
+            hasIoStoreGlobalData = s.Provider.GlobalData is not null
+        };
+        if (ProtocolJson.Serialize(compact).Length <= _options.MaxResponseChars)
+            return compact;
+
+        return new
+        {
+            sessionId = s.Id, projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
+            texturePlatform = s.Provider.Versions.Platform.ToString(), providerType = s.Provider.GetType().Name,
+            profileFallback = s.ProfileFallback,
+            fileCount = s.Files.Length, mountedArchives = s.Provider.MountedVfs.Count, unloadedArchives = s.Provider.UnloadedVfs.Count,
+            requiredKeyCount, requiredKeyGuidsOmittedForBudget = requiredKeyCount > 0, suppliedKeyCount = s.Provider.Keys.Count,
+            hasMappings = s.Provider.MappingsContainer is not null,
+            culture = s.Provider.Internationalization.Culture, registryLoaded = s.Registry is not null,
+            hasIoStoreGlobalData = s.Provider.GlobalData is not null,
+            metadataOmittedForBudget = true
+        };
+    }
+
     public async Task<object> CloseSession(string id, CancellationToken ct)
     {
-        var session = Session(id);
+        if (!_sessions.TryGetValue(id, out var session))
+            return new { sessionId = id, closed = true };
         lock (_jobsSync)
         {
             if (_jobs.Values.Any(j => j.SessionId == id && !IsTerminal(j))) throw new InvalidOperationException("Session has an active export job. Cancel it and wait for terminal status before closing.");
             session.Closed = true;
         }
-        // Once closed to new calls, finish disposal even if the caller disconnects.
+        // Once closed to new calls, finish disposal even if the caller disconnects or dynamic authorization was revoked.
         await session.Gate.WaitAsync(CancellationToken.None);
         try { _sessions.TryRemove(id, out _); session.Provider.Dispose(); return new { sessionId = id, closed = true }; }
         finally { session.Gate.Release(); }
@@ -166,12 +302,25 @@ public sealed partial class FModelService : IAsyncDisposable
     public Task<object> SubmitKeys(string id, Dictionary<string, string> keys, CancellationToken ct)
     {
         var parsed = ParseKeys(keys);
-        return InSession(id, s => { s.Provider.SubmitKeys(parsed); s.Provider.PostMount(); s.RefreshFiles(); return SessionInfo(s); }, ct);
+        return InSession(id, s =>
+        {
+            s.Provider.SubmitKeys(parsed);
+            s.Provider.PostMount();
+            s.RefreshFiles();
+            return BuildSessionInfoResponse(s);
+        }, ct);
     }
 
     public Task<object> SetMappings(string id, string path, CancellationToken ct) => InSession(id, s =>
     {
-        s.Provider.MappingsContainer = LoadMappings(path); s.MappingsPath = path; s.Registry = null; return SessionInfo(s);
+        using (_paths.BeginAuthorizationScope(reuseExisting: true))
+        {
+            var resolved = _paths.Input(path);
+            s.Provider.MappingsContainer = LoadMappings(resolved);
+            s.MappingsPath = resolved;
+            s.Registry = null;
+            return BuildSessionInfoResponse(s);
+        }
     }, ct);
 
     public Task<object> LoadVirtualPaths(string id, CancellationToken ct) => InSession(id, s =>
@@ -190,7 +339,14 @@ public sealed partial class FModelService : IAsyncDisposable
     private static Dictionary<FGuid, FAesKey> ParseKeys(Dictionary<string, string> keys)
     {
         if (keys.Count > 256) throw new ArgumentException("At most 256 AES keys per call.");
-        try { return keys.ToDictionary(k => ParseGuid(k.Key), k => new FAesKey(k.Value)); }
+        try
+        {
+            return keys.ToDictionary(
+                k => ParseGuid(k.Key),
+                k => TryNormalizeAesKeyHex(k.Value, out var normalized)
+                    ? new FAesKey(normalized)
+                    : throw new ArgumentException("Invalid AES key."));
+        }
         catch { throw new ArgumentException("Invalid AES key map. Use GUID strings (all zeros for the main key) and 64 hexadecimal key digits. Key values are never returned."); }
     }
     private static FGuid ParseGuid(string value) => Guid.TryParse(value, out var guid) ? (FGuid)guid : throw new ArgumentException("Invalid GUID.");
@@ -201,7 +357,15 @@ public sealed partial class FModelService : IAsyncDisposable
     {
         var s = Session(id);
         await s.Gate.WaitAsync(ct);
-        try { if (s.Closed) throw new InvalidOperationException("Session is closed."); return await Task.Run(() => action(s), ct); }
+        try
+        {
+            if (s.Closed) throw new InvalidOperationException("Session is closed.");
+            using (_paths.BeginAuthorizationScope())
+            {
+                EnsureSessionAuthorized(s, reuseCurrentScope: true);
+                return await Task.Run(() => action(s), ct);
+            }
+        }
         finally { s.Gate.Release(); }
     }
     internal static bool Contains(string? text, string? query) => string.IsNullOrEmpty(query) || (text?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false);
@@ -224,7 +388,14 @@ public sealed partial class FModelService : IAsyncDisposable
     }
     private void CheckSize(GameFile f)
     {
-        if (f.Size < 0 || f.Size > _options.MaxReadBytes) throw new InvalidOperationException("Asset exceeds maxReadBytes. Increase the server limit for this asset.");
+        var size = f.Size;
+        if (f is OsGameFile loose)
+        {
+            var info = new FileInfo(loose.ActualFile.FullName);
+            if (!info.Exists) throw new FileNotFoundException("Asset file no longer exists on disk.");
+            size = info.Length;
+        }
+        if (size < 0 || size > _options.MaxReadBytes) throw new InvalidOperationException("Asset exceeds maxReadBytes. Increase the server limit for this asset.");
     }
     public async ValueTask DisposeAsync()
     {

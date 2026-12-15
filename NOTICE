@@ -6,12 +6,16 @@ Not affiliated with or endorsed by FModel, CUE4Parse, Epic Games, or OpenAI.
 
 FModel: Copyright FModel contributors, GPL-3.0.
 CUE4Parse: Copyright CUE4Parse contributors, Apache-2.0.
-Pinned CUE4Parse revision: 2bcceaf7bf129e4a52bc36d0a174dd3efb5fbfe0
+Pinned CUE4Parse revision: 90b49aa7e6e350efc5cc031fff69d8d06fbf9592
 Source: https://github.com/FabianFG/CUE4Parse
 
 CUE4Parse integrations are applied by scripts/Initialize-Mcp.ps1:
-- An output-path validator callback protects automatically queued exports.
-- Microsoft.Bcl.Memory is directly pinned to version 10.0.10.
+- ExportSession.OutputPathValidator protects automatically queued conversion exports.
+- RocketLeagueAes remote HTTP key fetching is disabled for offline operation.
+- Honor of Kings World and Crystal of Atlan index caches stay strictly in memory without writing to input or parent directories.
+- Ash Echoes store/repo lookups are confined to the opened working directory, and ProSpi native DLL extraction/executable scanning is disabled.
+- Encrypted global.utoc initialization, plaintext-index/encrypted-content PAK key binding, and PostMount file-index rebuilding are hardened for MCP sessions.
+- Microsoft.Bcl.Memory 11.0.0 is referenced directly by the pinned upstream CUE4Parse revision and verified during initialization.
 
 Binary releases include CUE4Parse's LICENSE and NOTICE under licenses/, a generated
 THIRD-PARTY-NOTICES.md, package license files, and .NET runtime notices.

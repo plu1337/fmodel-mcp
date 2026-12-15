@@ -87,9 +87,14 @@ you pass replacement folder parameters, in which case the previous configuration
 Versioned installation directories keep a running server from interrupting file copies.
 
 To connect an existing MCP installation to FModel, or refresh allowed folders after changing games, run
-`./Install-Mcp.ps1 -ImportFModel` from an extracted release. Use `-FModelSettingsPath` for an alternate
-settings file. Changes to saved keys/profile overrides are read on each saved-game open; changed access
-roots or codec paths require a server restart. Existing sessions keep their original profile.
+`./Install-Mcp.ps1 -ImportFModel` from an extracted release. Use `-FModelSettingsPath` or
+`-AdditionalFModelSettingsPaths` for alternate/portable settings files. By default, allowed folders stay
+in static `inputRoots` (`trustSavedGameRoots=false`); pass `-TrustSavedGameRoots` (and optionally
+`-MigrateLegacyRoots` together with dynamic trust to prune previously imported static roots) to dynamically
+authorize saved FModel profiles and single explicit mapping overrides with checkpoint revocation. Changes
+to saved keys/profile overrides (and dynamic roots when `trustSavedGameRoots=true`) are evaluated at the
+next open or authorization checkpoint; changes to static `inputRoots`, codec paths, or `config.json` itself
+require a server restart. Existing sessions keep their original profile.
 
 To remove the registration, run `codex mcp remove fmodel`, or remove it in the app's MCP settings.
 Then remove unwanted installation folders yourself; keep any inputs or exports you need.

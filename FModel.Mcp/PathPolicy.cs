@@ -1,12 +1,12 @@
 namespace FModel.Mcp;
 
-public sealed class PathPolicy(ServerOptions options)
+public sealed partial class PathPolicy(ServerOptions options)
 {
     public string Input(string path, bool directory = false)
     {
         if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Input paths must be absolute.");
-        var full = Path.GetFullPath(path);
-        if (!options.InputRoots.Any(root => IsWithin(root, full)))
+        var full = directory ? NormalizeDirectoryPath(path) : Path.GetFullPath(path);
+        if (!IsAllowed(full, directory))
             throw new ArgumentException("Path is outside configured inputRoots. Update the server configuration to allow it.");
         RejectLinks(full);
         if (directory ? !Directory.Exists(full) : !File.Exists(full))
@@ -62,6 +62,23 @@ public sealed class PathPolicy(ServerOptions options)
         {
             if ((File.Exists(item.FullName) || Directory.Exists(item.FullName)) && (File.GetAttributes(item.FullName) & FileAttributes.ReparsePoint) != 0)
                 throw new ArgumentException("Symbolic links and junctions are not allowed in input/output paths.");
+        }
+    }
+
+    public static bool HasReparsePoint(string path)
+    {
+        try
+        {
+            for (var item = new FileInfo(Path.GetFullPath(path)); item is not null; item = item.Directory is { } parent ? new FileInfo(parent.FullName) : null)
+            {
+                if ((File.Exists(item.FullName) || Directory.Exists(item.FullName)) && (File.GetAttributes(item.FullName) & FileAttributes.ReparsePoint) != 0)
+                    return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
         }
     }
 
